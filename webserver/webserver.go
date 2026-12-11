@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -32,16 +33,37 @@ import (
 
 var server *http.Server
 
+// StaticRoot adalah folder file statis (UI web) di disk.
 var StaticRoot string
-var staticRoot *os.Root
+
+// StaticFS, jika diisi, dipakai sebagai sumber file statis menggantikan
+// StaticRoot, misalnya salinan folder static/ yang tertanam di binary.
+var StaticFS fs.FS
+
+var staticRoot fs.FS
+
+// staticModTime dipakai sebagai waktu modifikasi file statis yang tidak
+// punya waktu modifikasi (file tertanam di binary), agar ETag dan
+// Last-Modified berubah saat binary diperbarui.
+var staticModTime time.Time
 
 var Insecure bool
 
 func Serve(address string, dataDir string) error {
-	var err error
-	staticRoot, err = os.OpenRoot(StaticRoot)
-	if err != nil {
-		return err
+	if StaticFS != nil {
+		staticRoot = StaticFS
+		staticModTime = time.Now()
+		if exe, err := os.Executable(); err == nil {
+			if fi, err := os.Stat(exe); err == nil {
+				staticModTime = fi.ModTime()
+			}
+		}
+	} else {
+		root, err := os.OpenRoot(StaticRoot)
+		if err != nil {
+			return err
+		}
+		staticRoot = root.FS()
 	}
 	http.Handle("/", &fileHandler{staticRoot})
 	http.HandleFunc("/group/", groupHandler)
@@ -232,8 +254,17 @@ func redirect(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// fileModTime mengembalikan waktu modifikasi fi, atau staticModTime jika
+// fi tidak punya waktu modifikasi (file tertanam di binary).
+func fileModTime(fi os.FileInfo) time.Time {
+	if t := fi.ModTime(); !t.IsZero() {
+		return t
+	}
+	return staticModTime
+}
+
 func makeCachable(w http.ResponseWriter, p string, fi os.FileInfo, cachable bool) {
-	etag := fmt.Sprintf("\"%v-%v\"", fi.Size(), fi.ModTime().UnixNano())
+	etag := fmt.Sprintf("\"%v-%v\"", fi.Size(), fileModTime(fi).UnixNano())
 	w.Header().Set("ETag", etag)
 	if !cachable {
 		w.Header().Set("cache-control", "no-cache")
@@ -250,7 +281,7 @@ func makeCachable(w http.ResponseWriter, p string, fi os.FileInfo, cachable bool
 
 // fileHandler is our custom reimplementation of http.FileServer
 type fileHandler struct {
-	root *os.Root
+	root fs.FS
 }
 
 func (fh *fileHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -269,11 +300,11 @@ func (fh *fileHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"internal server error", http.StatusInternalServerError)
 		return
 	}
-	var p string
-	if r.URL.Path == "/" {
-		p = "."
-	} else {
-		p = r.URL.Path[1:]
+	// fs.FS hanya menerima path bersih tanpa "/" di awal atau akhir.
+	p := path.Clean(r.URL.Path[1:])
+	if !fs.ValidPath(p) {
+		notFound(w, r)
+		return
 	}
 
 	f, err := fh.root.Open(p)
@@ -320,13 +351,23 @@ func (fh *fileHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p = index
 	}
 
+	serveContent(w, r, p, f, fi)
+}
+
+// serveContent mengirim isi file statis f beserta header cache.
+func serveContent(w http.ResponseWriter, r *http.Request, p string, f fs.File, fi fs.FileInfo) {
+	rs, ok := f.(io.ReadSeeker)
+	if !ok {
+		internalError(w, "HTTP server error: %v is not seekable", p)
+		return
+	}
 	makeCachable(w, p, fi, true)
-	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+	http.ServeContent(w, r, fi.Name(), fileModTime(fi), rs)
 }
 
 // serveFile is similar to http.ServeFile, except that it doesn't check
 // for .. and adds cachability headers.
-func serveFile(w http.ResponseWriter, r *http.Request, root *os.Root, p string) {
+func serveFile(w http.ResponseWriter, r *http.Request, root fs.FS, p string) {
 	f, err := root.Open(p)
 	if err != nil {
 		httpError(w, err, r)
@@ -344,8 +385,7 @@ func serveFile(w http.ResponseWriter, r *http.Request, root *os.Root, p string) 
 		return
 	}
 
-	makeCachable(w, p, fi, true)
-	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+	serveContent(w, r, p, f, fi)
 }
 
 func parseGroupName(prefix string, p string) string {

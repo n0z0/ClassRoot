@@ -133,18 +133,10 @@ func main() {
 	}
 	_ = os.MkdirAll(diskwriter.Directory, 0755)
 
-	// Fallback lokasi static jika ./static/ tidak ditemukan di working dir
-	if webserver.StaticRoot == "./static/" || webserver.StaticRoot == "./static" {
-		if _, err := os.Stat(webserver.StaticRoot); os.IsNotExist(err) {
-			if exePath, err := os.Executable(); err == nil {
-				exeDir := filepath.Dir(exePath)
-				exeStatic := filepath.Join(exeDir, "static")
-				if _, err := os.Stat(exeStatic); err == nil {
-					webserver.StaticRoot = exeStatic
-				}
-			}
-		}
-	}
+	// Lokasi file statis (UI web): ./static/, static/ di samping
+	// executable, atau salinan yang tertanam di binary.
+	webserver.StaticRoot, webserver.StaticFS =
+		resolveStaticDir(webserver.StaticRoot)
 
 	if udpRange != "" {
 		if strings.ContainsRune(udpRange, '-') {
@@ -317,6 +309,15 @@ func printCredentials(admin groupCredential, err error) {
 	fmt.Printf("    Presenter : username %-12s password %s\n",
 		"(bebas)", "(bebas, asal tidak kosong)")
 	fmt.Printf("  Folder Rekaman: %s\n", diskwriter.Directory)
+	staticDir := "(tertanam di binary)"
+	if webserver.StaticFS == nil {
+		if abs, err := filepath.Abs(webserver.StaticRoot); err == nil {
+			staticDir = abs
+		} else {
+			staticDir = webserver.StaticRoot
+		}
+	}
+	fmt.Printf("  File Web      : %s\n", staticDir)
 	fmt.Println("==================================================================")
 	fmt.Println()
 }
